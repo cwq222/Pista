@@ -139,6 +139,9 @@ object SQLStatementExecutor extends Logging {
           selectContext = Some(context)
           if (allProcessors.nonEmpty)
             result = ProcessorManager.executeChain(result, allProcessors, context)
+          pipeline.foreach { spec =>
+            result = spec.applyMllibStages(result)
+          }
 
           // outputPolicy handles it: set actionTriggered=true only upon successful write.
           try {
