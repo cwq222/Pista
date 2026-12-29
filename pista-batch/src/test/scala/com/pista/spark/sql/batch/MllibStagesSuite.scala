@@ -57,6 +57,36 @@ class MllibStagesSuite extends AnyFunSuite with BeforeAndAfterAll {
     assertVector(1, Seq(1.0, 1.0))
   }
 
+  test("MinMaxScaler excludes NaN from bounds and preserves NaN and null outputs") {
+    val input = spark.sql(
+      "SELECT 1 AS id, CAST(2.0 AS DOUBLE) AS flux " +
+        "UNION ALL SELECT 2, CAST(4.0 AS DOUBLE) " +
+        "UNION ALL SELECT 3, CAST(6.0 AS DOUBLE) " +
+        "UNION ALL SELECT 4, CAST('NaN' AS DOUBLE) " +
+        "UNION ALL SELECT 5, CAST(NULL AS DOUBLE)")
+    val result = MllibStages.apply(input, MllibStages.build(Seq(
+      MllibStageSpec("MinMaxScaler", Map(
+        "inputCol" -> "\"flux\"",
+        "outputCol" -> "\"flux_mm\"")))))
+    val rows = result.orderBy("id").collect()
+    assert(rows(0).getAs[Double]("flux_mm") == 0.0)
+    assert(rows(1).getAs[Double]("flux_mm") == 0.5)
+    assert(rows(2).getAs[Double]("flux_mm") == 1.0)
+    assert(java.lang.Double.isNaN(rows(3).getAs[Double]("flux_mm")))
+    assert(rows(4).isNullAt(rows(4).fieldIndex("flux_mm")))
+
+    val allNonFinite = spark.sql(
+      "SELECT 1 AS id, CAST('NaN' AS DOUBLE) AS flux " +
+        "UNION ALL SELECT 2, CAST(NULL AS DOUBLE)")
+    val preserved = MllibStages.apply(allNonFinite, MllibStages.build(Seq(
+      MllibStageSpec("MinMaxScaler", Map(
+        "inputCol" -> "\"flux\"",
+        "outputCol" -> "\"flux_mm\"")))))
+    val nonFiniteRows = preserved.orderBy("id").collect()
+    assert(java.lang.Double.isNaN(nonFiniteRows(0).getAs[Double]("flux_mm")))
+    assert(nonFiniteRows(1).isNullAt(nonFiniteRows(1).fieldIndex("flux_mm")))
+  }
+
   test("StandardScaler and MinMaxScaler scale scalar columns in place and preserve nulls") {
     val input = spark.sql(
       "SELECT 1 AS id, CAST(1.0 AS DOUBLE) AS flux " +

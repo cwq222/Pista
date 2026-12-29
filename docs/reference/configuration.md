@@ -123,10 +123,12 @@ requiring intermediate materialization or external model files. Spark MLlib vali
 parameters and schemas.
 
 `StandardScaler` and `MinMaxScaler` scale numeric scalar columns per row while preserving nulls,
-which is suitable for direct delivery to supported Pista destinations. If the configured input
-column is a Spark `Vector` column, they keep the native Spark MLlib vector behavior. `StandardScaler`
-defaults to `withMean=true` in Pista for z-score semantics unless `withMean=false` is configured
-explicitly; `withStd` keeps the Spark default of `true`. `VectorAssembler` remains available for vector-valued workflows. Columns
+which is suitable for direct delivery to supported Pista destinations. `MinMaxScaler` excludes NaN
+values when computing bounds while preserving NaN and null outputs. Positive and negative infinity
+are not specially supported. If the configured input column is a Spark `Vector` column, they keep
+the native Spark MLlib vector behavior. `StandardScaler` defaults to `withMean=true` in Pista for
+z-score semantics unless `withMean=false` is configured explicitly; `withStd` keeps the Spark
+default of `true`. `VectorAssembler` remains available for vector-valued workflows. Columns
 whose output type is Spark `Vector` require an output destination that can represent them, so choose
 compatible columns under `output` or convert the values before delivery.
 

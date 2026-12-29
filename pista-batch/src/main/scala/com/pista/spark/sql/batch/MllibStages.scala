@@ -7,7 +7,7 @@ import org.apache.spark.ml.linalg.SQLDataTypes
 import org.apache.spark.ml.param.{DoubleParam, FloatParam, Param, Params}
 import org.apache.spark.ml.{Estimator, PipelineStage, Transformer}
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.functions.{avg, col, count, lit, max, min, stddev_samp, when}
+import org.apache.spark.sql.functions.{avg, col, count, isnan, lit, max, min, stddev_samp, when}
 import org.apache.spark.sql.types.{DoubleType, NumericType}
 
 import scala.util.control.NonFatal
@@ -147,13 +147,21 @@ private[batch] object MllibStages extends Logging {
             when(col(inputCol).isNull, nullValue).otherwise(scaled))
         }
       case scaler: MinMaxScaler =>
+        val finiteCol = when(col(inputCol).isNull, nullValue)
+          .when(isnan(doubleCol), nullValue)
+          .otherwise(doubleCol)
         val stats = df.agg(
-          count(col(inputCol)).as("count"),
-          min(doubleCol).as("min"),
-          max(doubleCol).as("max")).head()
+          count(finiteCol).as("count"),
+          min(finiteCol).as("min"),
+          max(finiteCol).as("max")).head()
+        def withScaled(scaled: org.apache.spark.sql.Column): DataFrame =
+          df.withColumn(outputCol,
+            when(col(inputCol).isNull, nullValue)
+              .when(isnan(doubleCol), doubleCol)
+              .otherwise(scaled))
         if (stats.getLong(0) == 0L) {
-          logWarning(s"MLlib stage $stageNumber ($operator) has no non-null values for $inputCol")
-          df.withColumn(outputCol, nullValue)
+          logWarning(s"MLlib stage $stageNumber ($operator) has no finite values for $inputCol")
+          withScaled(nullValue)
         } else {
           val originalMin = stats.getDouble(1)
           val originalMax = stats.getDouble(2)
@@ -164,8 +172,7 @@ private[batch] object MllibStages extends Logging {
                 lit((scaler.getMax - scaler.getMin) / range) + lit(scaler.getMin)
             else
               lit((scaler.getMin + scaler.getMax) / 2)
-          df.withColumn(outputCol,
-            when(col(inputCol).isNull, nullValue).otherwise(scaled))
+          withScaled(scaled)
         }
       case _ => throw invalid(stageNumber, s"$operator is not a supported scaler")
     }
