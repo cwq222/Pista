@@ -105,6 +105,44 @@ class MllibStagesSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(constant.collect().map(_.getAs[Double]("flux_mm")).toSeq == Seq(0.5, 0.5))
   }
 
+  test("scalar scalers reject an existing output column before running") {
+    val input = spark.sql(
+      "SELECT 1 AS id, CAST(1.0 AS DOUBLE) AS flux, CAST(9.0 AS DOUBLE) AS flux_scaled")
+    val existing = intercept[PistaConfigException](MllibStages.apply(input, MllibStages.build(Seq(
+      MllibStageSpec("StandardScaler", Map(
+        "inputCol" -> "\"flux\"",
+        "outputCol" -> "\"flux_scaled\""))))))
+    assert(existing.getErrorClass == "PISTA_PIPELINE_MLIB_INVALID")
+    assert(existing.getMessage.contains("output column already exists"))
+
+    val sameAsInput = intercept[PistaConfigException](MllibStages.apply(input, MllibStages.build(Seq(
+      MllibStageSpec("MinMaxScaler", Map(
+        "inputCol" -> "\"flux\"",
+        "outputCol" -> "\"flux\""))))))
+    assert(sameAsInput.getErrorClass == "PISTA_PIPELINE_MLIB_INVALID")
+    assert(sameAsInput.getMessage.contains("output column already exists"))
+
+    val allNull = spark.sql(
+      "SELECT 1 AS id, CAST(NULL AS DOUBLE) AS flux, CAST(NULL AS DOUBLE) AS flux_scaled")
+    val nullInput = intercept[PistaConfigException](MllibStages.apply(allNull, MllibStages.build(Seq(
+      MllibStageSpec("StandardScaler", Map(
+        "inputCol" -> "\"flux\"",
+        "outputCol" -> "\"flux_scaled\""))))))
+    assert(nullInput.getErrorClass == "PISTA_PIPELINE_MLIB_INVALID")
+    assert(nullInput.getMessage.contains("output column already exists"))
+  }
+
+  test("MinMaxScaler rejects invalid target bounds before SQL execution") {
+    val invalid = intercept[PistaConfigException](MllibStages.build(Seq(
+      MllibStageSpec("MinMaxScaler", Map(
+        "inputCol" -> "\"flux\"",
+        "outputCol" -> "\"flux_scaled\"",
+        "min" -> "10",
+        "max" -> "1")))))
+    assert(invalid.getErrorClass == "PISTA_PIPELINE_MLIB_INVALID")
+    assert(invalid.getMessage.contains("min must be less than max"))
+  }
+
   test("mean and mode imputation and string index encoding use native parameters") {
     val input = spark.sql(
       "SELECT 1 AS id, CAST(10.0 AS DOUBLE) AS flux, 'b' AS prov " +
@@ -240,6 +278,19 @@ class MllibStagesSuite extends AnyFunSuite with BeforeAndAfterAll {
           |""".stripMargin)
       assert(unknownParameter.getErrorClass == "PISTA_PIPELINE_MLIB_INVALID")
       assert(!unknownParameter.getMessage.contains("sensitive-value"))
+
+      val invalidBounds = submit(
+        """transformation:
+          |  stages:
+          |    - name: MinMaxScaler
+          |      params:
+          |        inputCol: id
+          |        outputCol: id_scaled
+          |        min: 10
+          |        max: 1
+          |""".stripMargin)
+      assert(invalidBounds.getErrorClass == "PISTA_PIPELINE_MLIB_INVALID")
+      assert(invalidBounds.getMessage.contains("min must be less than max"))
       assert(!Files.exists(temp.resolve("unused")))
     } finally {
       spark.conf.unset("spark.pista.pipeline.config")

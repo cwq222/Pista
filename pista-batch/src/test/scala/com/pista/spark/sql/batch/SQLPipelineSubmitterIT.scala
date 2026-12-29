@@ -78,6 +78,59 @@ class SQLPipelineSubmitterIT extends BatchSubmitterIT {
     }
   }
 
+  test("data quality metrics complete on the final write with scalar scaling enabled") {
+    val suffix = java.util.UUID.randomUUID().toString.replace("-", "").take(8)
+    val script = Files.createTempFile("pista-it-dq-mllib-", ".sql")
+    val yaml = Files.createTempFile("pista-it-dq-mllib-", ".yaml")
+    ContainerSuite.registerPath(script)
+    ContainerSuite.registerPath(yaml)
+    val outputDir = s"/opt/spark/work-dir/pista-it-dq-output-$suffix"
+    val metricsDir = s"/opt/spark/work-dir/pista-it-dq-metrics-$suffix"
+    try {
+      Files.write(script,
+        """SELECT id,
+          |       CASE WHEN id % 20 = 0 THEN CAST(NULL AS DOUBLE) ELSE CAST(id AS DOUBLE) END AS flux
+          |FROM range(1000)""".stripMargin.getBytes(StandardCharsets.UTF_8))
+      Files.write(yaml,
+        s"""input: {sqlFile: ${script.getFileName}}
+           |transformation:
+           |  stages:
+           |    - name: StandardScaler
+           |      params: {inputCol: flux, outputCol: flux_scaled, withStd: true}
+           |output:
+           |  format: parquet
+           |  path: "$outputDir"
+           |  mode: overwrite
+           |  columns: [id, flux, flux_scaled]
+           |""".stripMargin.getBytes(StandardCharsets.UTF_8))
+      val conf = new util.HashMap[String, String]()
+      conf.put("spark.pista.pipeline.config", yaml.getFileName.toString)
+      conf.put("spark.pista.metrics.enabled", "true")
+      conf.put("spark.pista.metrics.output.path", metricsDir)
+
+      val result = sparkRuntime.submitResult(None, util.Collections.emptyMap[String, String](),
+        conf, Seq(yaml, script))
+
+      assert(result.getExitCode == 0, result.getStderr)
+      val metricsResult = sparkRuntime.execInContainer(
+        "bash", "-lc", s"cat $metricsDir/data_quality_metrics.jsonl")
+      assert(metricsResult.getExitCode == 0, metricsResult.getStderr)
+      val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
+      val records = metricsResult.getStdout.split("\n").iterator
+        .filter(_.trim.nonEmpty).map(mapper.readTree).toSeq
+      val quality = records.find(_.path("columnStats").has("flux")).getOrElse(
+        fail("No data quality metric found for flux"))
+      assert(quality.path("totalRecords").asLong() == 1000L)
+      assert(quality.path("columnStats").path("flux").path("nullCount").asLong() == 50L)
+      assert(math.abs(
+        quality.path("columnStats").path("flux").path("nullRatio").asDouble() - 0.05) < 1e-9)
+      assert(quality.path("columnStats").path("flux_scaled").path("nullCount").asLong() == 50L)
+    } finally {
+      Files.deleteIfExists(script)
+      Files.deleteIfExists(yaml)
+    }
+  }
+
   private def uniqueHiveTable(prefix: String): String =
     s"${prefix}_${java.util.UUID.randomUUID().toString.replace("-", "").take(8)}"
 

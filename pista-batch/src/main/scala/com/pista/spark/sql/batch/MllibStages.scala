@@ -3,12 +3,11 @@ package com.pista.spark.sql.batch
 import com.pista.spark.errors.{PistaConfigException, PistaErrors}
 import org.apache.spark.internal.Logging
 import org.apache.spark.ml.feature.{Imputer, MinMaxScaler, StandardScaler, StringIndexer, VectorAssembler}
-import org.apache.spark.ml.functions.array_to_vector
 import org.apache.spark.ml.linalg.SQLDataTypes
 import org.apache.spark.ml.param.{DoubleParam, FloatParam, Param, Params}
 import org.apache.spark.ml.{Estimator, PipelineStage, Transformer}
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.functions.{array, col, lit, when}
+import org.apache.spark.sql.functions.{avg, col, count, lit, max, min, stddev_samp, when}
 import org.apache.spark.sql.types.{DoubleType, NumericType}
 
 import scala.util.control.NonFatal
@@ -56,6 +55,11 @@ private[batch] object MllibStages extends Logging {
     if (spec.name == "StandardScaler" && !spec.params.contains("withMean")) {
       params.asInstanceOf[StandardScaler].setWithMean(true)
     }
+    if (spec.name == "MinMaxScaler") {
+      val scaler = params.asInstanceOf[MinMaxScaler]
+      if (!(scaler.getMin < scaler.getMax))
+        throw invalid(stageNumber, "parameter min must be less than max")
+    }
     if (scalerOperators.contains(spec.name)) {
       val inputCol = requiredStringParam(params, "inputCol", spec.name, stageNumber)
       val outputCol = requiredStringParam(params, "outputCol", spec.name, stageNumber)
@@ -95,6 +99,8 @@ private[batch] object MllibStages extends Logging {
     val field = df.schema.fields.find(_.name == inputCol).getOrElse(
       throw invalid(stageNumber,
         s"input column for $operator is not present in the input schema"))
+    if (df.schema.fieldNames.contains(outputCol))
+      throw invalid(stageNumber, "output column already exists in the input schema")
     field.dataType match {
       case _: NumericType =>
         applyScalarScaler(operator, params, inputCol, outputCol, stageNumber, df)
@@ -113,53 +119,56 @@ private[batch] object MllibStages extends Logging {
       outputCol: String,
       stageNumber: Int,
       df: DataFrame): DataFrame = {
-    val nonNull = df.filter(col(inputCol).isNotNull)
-    if (nonNull.isEmpty) {
-      logWarning(s"MLlib stage $stageNumber ($operator) has no non-null values for $inputCol")
-      return df.withColumn(outputCol, lit(null).cast(DoubleType))
-    }
-    val vectorCol = uniqueColumn(nonNull, s"__pista_mllib_${stageNumber}_vector")
-    val vectors = nonNull.select(col("*"),
-      array_to_vector(array(col(inputCol).cast(DoubleType))).as(vectorCol))
-    val value = col(inputCol).cast(DoubleType)
+    val doubleCol = col(inputCol).cast(DoubleType)
     val nullValue = lit(null).cast(DoubleType)
-    val scaled = params match {
+    params match {
       case scaler: StandardScaler =>
-        val fitted = new StandardScaler()
-          .setInputCol(vectorCol)
-          .setOutputCol(uniqueColumn(vectors, s"__pista_mllib_${stageNumber}_scaled"))
-          .setWithMean(scaler.getWithMean)
-          .setWithStd(scaler.getWithStd)
-          .fit(vectors)
-        val mean = fitted.mean.toArray.head
-        val std = fitted.std.toArray.head
-        if (scaler.getWithMean && scaler.getWithStd) {
-          if (std == 0.0) lit(0.0) else (value - lit(mean)) / lit(std)
-        } else if (scaler.getWithMean) {
-          value - lit(mean)
-        } else if (scaler.getWithStd) {
-          if (std == 0.0) lit(0.0) else value / lit(std)
+        val stats = df.agg(
+          count(col(inputCol)).as("count"),
+          avg(doubleCol).as("mean"),
+          stddev_samp(doubleCol).as("std")).head()
+        if (stats.getLong(0) == 0L) {
+          logWarning(s"MLlib stage $stageNumber ($operator) has no non-null values for $inputCol")
+          df.withColumn(outputCol, nullValue)
         } else {
-          value
+          val mean = if (stats.isNullAt(1)) 0.0 else stats.getDouble(1)
+          val std = if (stats.isNullAt(2)) 0.0 else stats.getDouble(2)
+          val scaled =
+            if (scaler.getWithMean && scaler.getWithStd) {
+              if (std == 0.0) lit(0.0) else (doubleCol - lit(mean)) / lit(std)
+            } else if (scaler.getWithMean) {
+              doubleCol - lit(mean)
+            } else if (scaler.getWithStd) {
+              if (std == 0.0) lit(0.0) else doubleCol / lit(std)
+            } else {
+              doubleCol
+            }
+          df.withColumn(outputCol,
+            when(col(inputCol).isNull, nullValue).otherwise(scaled))
         }
       case scaler: MinMaxScaler =>
-        val fitted = new MinMaxScaler()
-          .setInputCol(vectorCol)
-          .setOutputCol(uniqueColumn(vectors, s"__pista_mllib_${stageNumber}_scaled"))
-          .setMin(scaler.getMin)
-          .setMax(scaler.getMax)
-          .fit(vectors)
-        val originalMin = fitted.originalMin.toArray.head
-        val originalMax = fitted.originalMax.toArray.head
-        val range = originalMax - originalMin
-        if (range != 0.0)
-          (value - lit(originalMin)) *
-            lit((scaler.getMax - scaler.getMin) / range) + lit(scaler.getMin)
-        else
-          lit((scaler.getMin + scaler.getMax) / 2)
+        val stats = df.agg(
+          count(col(inputCol)).as("count"),
+          min(doubleCol).as("min"),
+          max(doubleCol).as("max")).head()
+        if (stats.getLong(0) == 0L) {
+          logWarning(s"MLlib stage $stageNumber ($operator) has no non-null values for $inputCol")
+          df.withColumn(outputCol, nullValue)
+        } else {
+          val originalMin = stats.getDouble(1)
+          val originalMax = stats.getDouble(2)
+          val range = originalMax - originalMin
+          val scaled =
+            if (range != 0.0)
+              (doubleCol - lit(originalMin)) *
+                lit((scaler.getMax - scaler.getMin) / range) + lit(scaler.getMin)
+            else
+              lit((scaler.getMin + scaler.getMax) / 2)
+          df.withColumn(outputCol,
+            when(col(inputCol).isNull, nullValue).otherwise(scaled))
+        }
       case _ => throw invalid(stageNumber, s"$operator is not a supported scaler")
     }
-    df.withColumn(outputCol, when(col(inputCol).isNull, nullValue).otherwise(scaled))
   }
 
   private def requiredStringParam(
@@ -175,17 +184,6 @@ private[batch] object MllibStages extends Logging {
     }
     value.getOrElse(throw invalid(stageNumber,
       s"parameter $name is required for $operator"))
-  }
-
-  private def uniqueColumn(df: DataFrame, base: String): String = {
-    val existing = df.schema.fieldNames.toSet
-    var candidate = base
-    var suffix = 1
-    while (existing.contains(candidate)) {
-      candidate = s"${base}_$suffix"
-      suffix += 1
-    }
-    candidate
   }
 
   private def decodeJson(param: Param[Any], json: String): String = {

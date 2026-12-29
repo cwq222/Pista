@@ -103,7 +103,7 @@ object SQLStatementExecutor extends Logging {
             "metrics.enabled already injects it")
       filtered
     } else processors
-    val allProcessors = metricsProcessors ++ dedupedProcessors
+    val legacyProcessors = metricsProcessors ++ dedupedProcessors
 
     for ((sqlContent, index) <- steps.iterator.zipWithIndex) {
       val startTime = System.currentTimeMillis()
@@ -137,10 +137,17 @@ object SQLStatementExecutor extends Logging {
             sqlName = s"sql_${index + 1}"
           )
           selectContext = Some(context)
-          if (allProcessors.nonEmpty)
-            result = ProcessorManager.executeChain(result, allProcessors, context)
-          pipeline.foreach { spec =>
-            result = spec.applyMllibStages(result)
+          pipeline match {
+            case Some(spec) =>
+              if (dedupedProcessors.nonEmpty)
+                result = ProcessorManager.executeChain(result, dedupedProcessors, context)
+              result = spec.applyMllibStages(result)
+              result = spec.projectOutput(result)
+              if (metricsProcessors.nonEmpty)
+                result = ProcessorManager.executeChain(result, metricsProcessors, context)
+            case None =>
+              if (legacyProcessors.nonEmpty)
+                result = ProcessorManager.executeChain(result, legacyProcessors, context)
           }
 
           // outputPolicy handles it: set actionTriggered=true only upon successful write.

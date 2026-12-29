@@ -130,6 +130,10 @@ explicitly; `withStd` keeps the Spark default of `true`. `VectorAssembler` remai
 whose output type is Spark `Vector` require an output destination that can represent them, so choose
 compatible columns under `output` or convert the values before delivery.
 
+In pipeline mode, data-quality `Observation` is attached after configured processors, MLlib stages,
+and output column selection. It is completed by the final output write action, so data-quality
+metrics describe the final delivered columns rather than intermediate MLlib actions.
+
 Use non-empty YAML sequences for column, partition, processor and stage lists. Use mappings of scalar
 values for provider options. Engine settings use the existing Pista key suffixes, for example
 `output.clickhouse.host` maps to `spark.pista.clickhouse.host`. Dotted keys such as

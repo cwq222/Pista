@@ -24,8 +24,11 @@ private[batch] final case class PipelineJobSpec(
   def applyMllibStages(df: DataFrame): DataFrame =
     MllibStages.apply(df, mllibStages)
 
+  def projectOutput(df: DataFrame): DataFrame =
+    PipelineJobSpec.project(df, outputColumns)
+
   def write(df: DataFrame): Unit = {
-    val result = PipelineJobSpec.project(df, outputColumns)
+    val result = projectOutput(df)
     outputTable match {
       case Some(table) => OutputRouter.writeTable(result, table, output)
       case None => OutputRouter.write(result, output)
