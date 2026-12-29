@@ -88,21 +88,26 @@ object SQLStatementExecutor extends Logging {
 
     // Load custom processor (only when enabled)
     val processors = ProcessorManager.loadProcessors(spark, conf)
-    val processorConfig = if (processors.nonEmpty) Some(ProcessorManager.extractConfig(spark, conf)) else None
 
     // Data quality metrics collection automatic injection (enabled together with metrics.enabled)
     val metricsEnabled = conf.get(SubmitterConf.METRICS_ENABLED)
     val metricsProcessors = if (metricsEnabled) Seq(new DataQualityMetricsProcessor()) else Seq.empty
-    // Remove a manually configured duplicate when metrics already inject the processor.
+    // DataQualityMetricsProcessor is controlled by metrics.enabled; ignore manual duplicates either way.
     val dqClassName = classOf[DataQualityMetricsProcessor].getName
-    val dedupedProcessors = if (metricsEnabled) {
-      val filtered = processors.filterNot(_.getClass.getName == dqClassName)
-      if (filtered.size < processors.size)
+    val configuredDqProcessors = processors.filter(_.getClass.getName == dqClassName)
+    val dedupedProcessors = processors.filterNot(_.getClass.getName == dqClassName)
+    if (configuredDqProcessors.nonEmpty) {
+      if (metricsEnabled)
         logWarning(
           "Ignoring the manually configured DataQualityMetricsProcessor because " +
             "metrics.enabled already injects it")
-      filtered
-    } else processors
+      else
+        logWarning(
+          "Ignoring the manually configured DataQualityMetricsProcessor because " +
+            "metrics.enabled is false")
+    }
+    val processorConfig =
+      if (dedupedProcessors.nonEmpty) Some(ProcessorManager.extractConfig(spark, conf)) else None
     val legacyProcessors = metricsProcessors ++ dedupedProcessors
 
     for ((sqlContent, index) <- steps.iterator.zipWithIndex) {
